@@ -3,7 +3,6 @@
 import React, { useState, useEffect } from "react";
 
 const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
-const SECRET = process.env.NEXT_PUBLIC_ADMIN_SECRET ?? "";
 
 interface DayConfig { enabled: boolean; start: string; end: string; }
 interface Availability {

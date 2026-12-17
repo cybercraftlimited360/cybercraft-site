@@ -1,8 +1,20 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
+import { verifyTtsToken } from "@/lib/tts-sign";
+
+const MAX_TEXT_LENGTH = 1200;
 
 export async function GET(req: NextRequest) {
   const text = req.nextUrl.searchParams.get("text") || "";
+  const token = req.nextUrl.searchParams.get("token") || "";
+
   if (!text) return new NextResponse("Missing text", { status: 400 });
+  if (text.length > MAX_TEXT_LENGTH) return new NextResponse("Text too long", { status: 400 });
+
+  const secret = process.env.ADMIN_SECRET;
+  if (!secret) return new NextResponse("Not configured", { status: 500 });
+  if (!verifyTtsToken(text, token, secret)) {
+    return new NextResponse("Unauthorized", { status: 401 });
+  }
 
   const apiKey = process.env.ELEVENLABS_API_KEY;
   const voiceId = process.env.ELEVENLABS_VOICE_ID;

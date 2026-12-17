@@ -1,6 +1,7 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { redis } from "@/lib/redis";
 import { sendEmail } from "@/lib/mailer";
+import { signTtsUrl } from "@/lib/tts-sign";
 
 type Message = { role: string; content: string };
 
@@ -465,15 +466,15 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
   throw new Error("All AI providers exhausted");
 }
 
-function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, firstName: string, base: string): string {
+function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, firstName: string, base: string, ttsSecret: string): string {
   // Strip internal signals before speaking
   const clean = spokenText
     .replace(/\[END_CALL\]/gi, "")
     .replace(/\[BOOK_EMAIL:[^\]]*\]/gi, "")
     .trim();
 
-  const ttsUrl = (text: string) => `${base}/api/amy/tts?text=${encodeURIComponent(text)}`;
-  const timeoutMsg = `${base}/api/amy/tts?text=${encodeURIComponent(`Sorry about that — I didn't catch you. Feel free to call us back or visit cybercraft360.com. Have a great day!`)}`;
+  const ttsUrl = (text: string) => signTtsUrl(text, base, ttsSecret);
+  const timeoutMsg = signTtsUrl(`Sorry about that — I didn't catch you. Feel free to call us back or visit cybercraft360.com. Have a great day!`, base, ttsSecret);
 
   // Email readback turns have long spoken text — give extra silence timeout so Amy
   // isn't cut off while spelling out a long email address letter by letter
@@ -518,6 +519,7 @@ export async function POST(req: NextRequest) {
     let firstName = hasName ? name.split(" ")[0] : "";
 
     const base = process.env.NEXT_PUBLIC_SITE_URL || "https://cybercraft360.com";
+    const ttsSecret = process.env.ADMIN_SECRET || "";
 
     const historyKey = `amy:call:${callSid}`;
 
@@ -541,7 +543,7 @@ export async function POST(req: NextRequest) {
         history.push({ role: "assistant", content: reply });
         const actionUrl = `${base}/api/amy/respond?name=${encodeURIComponent(name)}&amp;company=${encodeURIComponent(company)}&amp;challenge=${encodeURIComponent(challenge)}&amp;inbound=true`;
         await redis.set(historyKey, history.filter(m => !m.content?.startsWith("[CONTEXT:")), { ex: 3600 });
-        return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base), { headers: { "Content-Type": "text/xml" } });
+        return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
       }
 
       const confirmed = speechResult.toLowerCase();
@@ -552,7 +554,7 @@ export async function POST(req: NextRequest) {
         history.push({ role: "assistant", content: reply });
         await redis.set(historyKey, history, { ex: 3600 });
         const actionUrl = `${base}/api/amy/respond?name=${encodeURIComponent(name)}&amp;company=${encodeURIComponent(company)}&amp;challenge=${encodeURIComponent(challenge)}`;
-        return new NextResponse(buildTwiml(reply, false, actionUrl, firstName, base), { headers: { "Content-Type": "text/xml" } });
+        return new NextResponse(buildTwiml(reply, false, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
       }
 
       // If we didn't have a name, the caller just told us who they are — extract it
@@ -598,7 +600,7 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       history.push({ role: "assistant", content: reply });
       await redis.set(historyKey, history.filter(m => !m.content?.startsWith("[CONTEXT:")), { ex: 3600 });
 
-      return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base), { headers: { "Content-Type": "text/xml" } });
+      return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
     }
 
     const actionUrl = `${base}/api/amy/respond?name=${encodeURIComponent(name)}&amp;company=${encodeURIComponent(company)}&amp;challenge=${encodeURIComponent(challenge)}${isInbound ? "&amp;inbound=true" : ""}`;
@@ -614,7 +616,7 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       const bargeinReply = `Sorry, I didn't quite catch that — could you say it again?`;
       history.push({ role: "assistant", content: bargeinReply });
       await redis.set(historyKey, history.slice(-24), { ex: 3600 });
-      return new NextResponse(buildTwiml(bargeinReply, false, actionUrl, firstName, base), { headers: { "Content-Type": "text/xml" } });
+      return new NextResponse(buildTwiml(bargeinReply, false, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
     }
 
     // Explicit callback request — caller is clearly asking to be called back later
@@ -625,7 +627,7 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       const callbackReply = `Of course, no problem at all! When's the best time to reach you — later today or tomorrow?`;
       history.push({ role: "assistant", content: callbackReply });
       await redis.set(historyKey, history.slice(-24), { ex: 3600 });
-      return new NextResponse(buildTwiml(callbackReply, false, actionUrl, firstName, base), { headers: { "Content-Type": "text/xml" } });
+      return new NextResponse(buildTwiml(callbackReply, false, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
     }
 
     const reply = await callLLM(history, systemPrompt);
@@ -766,15 +768,16 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       redis.set("amy:call-log", log.slice(-500)).catch(() => {});
     }
 
-    return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base), { headers: { "Content-Type": "text/xml" } });
+    return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
 
   } catch (err) {
     console.error("[Amy respond] error:", err);
     const fallbackBase = process.env.NEXT_PUBLIC_SITE_URL || "https://cybercraft360.com";
-    const fallbackText = encodeURIComponent("Hey, my connection's acting up — really sorry about that. Someone from CyberCraft360 will follow up with you shortly. Really appreciate your time!");
+    const fallbackSecret = process.env.ADMIN_SECRET || "";
+    const fallbackTts = signTtsUrl("Hey, my connection's acting up — really sorry about that. Someone from CyberCraft360 will follow up with you shortly. Really appreciate your time!", fallbackBase, fallbackSecret);
     return new NextResponse(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Play>${fallbackBase}/api/amy/tts?text=${fallbackText}</Play>
+  <Play>${fallbackTts}</Play>
   <Hangup/>
 </Response>`, { headers: { "Content-Type": "text/xml" } });
   }

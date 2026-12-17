@@ -2,10 +2,18 @@
 import { sendEmail } from "@/lib/mailer";
 
 export async function POST(req: NextRequest) {
+  const token = req.headers.get("x-admin-token");
+  const secret = process.env.ADMIN_SECRET;
+  if (!token || !secret || token !== Buffer.from(`cc360:${secret}:v2`).toString("base64")) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
   try {
     const { subject, body } = await req.json();
     if (!subject || !body) {
       return NextResponse.json({ error: "Missing subject or body" }, { status: 400 });
+    }
+    if (subject.length > 300 || body.length > 50000) {
+      return NextResponse.json({ error: "Payload too large" }, { status: 400 });
     }
 
     // Convert plain-text body to HTML (preserve line breaks and horizontal rules)

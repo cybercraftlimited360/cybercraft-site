@@ -312,7 +312,7 @@ export async function GET(req: NextRequest) {
 
     fetch(`${siteUrl}/api/notify-owner`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.CRON_SECRET}` },
+      headers: { "Content-Type": "application/json", "x-admin-token": Buffer.from(`cc360:${process.env.ADMIN_SECRET}:v2`).toString("base64") },
       body: JSON.stringify({ subject: `Weekly Leads: ${newLeads.length} new ${target.industry} prospects`, body }),
     }).catch(() => {});
   }

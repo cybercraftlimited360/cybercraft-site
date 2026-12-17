@@ -1,4 +1,5 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
+import { signTtsUrl } from "@/lib/tts-sign";
 
 export async function GET(req: NextRequest) {
   const { searchParams } = req.nextUrl;
@@ -10,6 +11,7 @@ export async function GET(req: NextRequest) {
   const firstName = hasName ? name.split(" ")[0] : "";
 
   const base = process.env.NEXT_PUBLIC_SITE_URL || "https://cybercraft360.com";
+  const ttsSecret = process.env.ADMIN_SECRET || "";
   const isInbound = !hasName && !req.nextUrl.searchParams.has("company");
   const actionUrl = `${base}/api/amy/respond?name=${encodeURIComponent(name)}&amp;company=${encodeURIComponent(company)}&amp;challenge=${encodeURIComponent(challenge)}${isInbound ? "&amp;inbound=true" : ""}`;
 
@@ -27,12 +29,12 @@ export async function GET(req: NextRequest) {
   // For outbound calls, play a personalized voicemail when nobody answers
   const fallbackTwiml = isInbound
     ? `<Hangup/>`
-    : `<Play>${base}/api/amy/tts?text=${encodeURIComponent(voicemailText)}</Play><Hangup/>`;
+    : `<Play>${signTtsUrl(voicemailText, base, ttsSecret)}</Play><Hangup/>`;
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" timeout="5" speechTimeout="1" action="${actionUrl}&amp;stage=opening" method="POST">
-    <Play>${base}/api/amy/tts?text=${encodeURIComponent(greeting)}</Play>
+    <Play>${signTtsUrl(greeting, base, ttsSecret)}</Play>
   </Gather>
   ${fallbackTwiml}
 </Response>`;

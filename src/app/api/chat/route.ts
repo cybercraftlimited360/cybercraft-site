@@ -236,7 +236,7 @@ export async function POST(req: NextRequest) {
       // Also fire owner notification (non-blocking)
       fetch(new URL("/api/notify-owner", req.url).toString(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-admin-token": Buffer.from(`cc360:${process.env.ADMIN_SECRET}:v2`).toString("base64") },
         body: JSON.stringify({
           subject: `💬 New Chat Lead — ${lead.name} @ ${lead.company}`,
           body: `NEW LEAD CAPTURED VIA WEBSITE CHAT\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\nName: ${lead.name}\nCompany: ${lead.company}\nChallenge: ${lead.challenge}\nEmail: ${lead.email || "Not provided"}\nPhone: ${lead.phone || "Not provided"}${blueprintContext ? `\n\nGUIDED FLOW ANSWERS\n${blueprintContext}` : ""}\n\n━━━━━━━━━━━━━━━━━━━━���━━━━━━━━\nCaptured by IRIS — CyberCraft360 Chat`,

@@ -155,6 +155,15 @@ export async function POST(req: NextRequest) {
   try {
     const lead = await req.json();
 
+    // Rate limit: 10 submissions per IP per hour
+    const ip = (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "anonymous";
+    const rlKey = `ratelimit:leads:${ip}`;
+    const rlCount = await redis.incr(rlKey);
+    if (rlCount === 1) await redis.expire(rlKey, 3600);
+    if (rlCount > 10) {
+      return NextResponse.json({ ok: false, error: "Too many requests" }, { status: 429 });
+    }
+
     // Reject incomplete leads — must have at minimum a name and either email or phone
     const hasName = lead.name && String(lead.name).trim().length > 1;
     const hasContact = (lead.email && String(lead.email).includes("@")) || (lead.phone && isValidPhone(lead.phone));
