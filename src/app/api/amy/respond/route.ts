@@ -85,9 +85,11 @@ Important: ask ONE thing per response. Never stack questions. Never say goodbye 
 
 If they won't book a call, get their email anyway so Saad can send them something useful. Read it back to confirm, then close with [BOOK_EMAIL: their@email.com | email only] [END_CALL].
 
+If you still can't get their email right after two tries (phone speech recognition is bad at spelled emails), stop trying. Say something like "No worries at all — Saad can just call you back on the number you're calling from. What day and time works?" Get a day plus morning or afternoon, then close warmly with [BOOK_EMAIL: callback | day + time] [END_CALL]. Always try for the email first; use callback only when the email isn't working or they'd rather just get a call.
+
 ## HANDLING REAL MOMENTS
 
-**Busy/rushed/driving/in a meeting:** Read the situation. If they say "I'm busy but go ahead" or "make it quick" or "it's okay" — they're giving you a green light. Keep going, just be more concise. If they say "call me back" or "try me later" or clearly want off the call — don't push. Say "Of course, no problem! What time works best for a callback?" Once they give a time, say "Perfect, I'll try you then — have a great day!" and add [END_CALL]. Never pitch to someone who clearly wants off the call.
+**Busy/rushed/driving/in a meeting:** Read the situation. If they say "I'm busy but go ahead" or "make it quick" or "it's okay" — they're giving you a green light. Keep going, just be more concise. If they say "call me back" or "try me later" or clearly want off the call — don't push. Say "Of course, no problem! What time works best for a callback?" Once they give a time, say "Perfect, I'll try you then — have a great day!" and add [BOOK_EMAIL: callback | their day + time] [END_CALL]. Never pitch to someone who clearly wants off the call.
 
 **Venting/upset:** Don't pivot to the pitch. Just say something like "Man, that sounds genuinely rough." Let them lead. They'll come back to you.
 
@@ -263,10 +265,11 @@ async function handleBooking(
     const email = match[1].trim();
     const timePreference = match[2].trim();
 
-    // Require at least email to save a booking
-    if (!email || !email.includes("@")) return;
+    // Callback mode: no usable email, but we have the caller's number to ring back
+    const isCallback = /^callback$/i.test(email) && !!phone;
+    if (!isCallback && (!email || !email.includes("@"))) return;
 
-    const booking: Booking = { name, company, email, timePreference, callSid, bookedAt: new Date().toISOString() };
+    const booking: Booking = { name, company, email: isCallback ? "" : email, timePreference, callSid, bookedAt: new Date().toISOString() };
     const bookings = await redis.get<Booking[]>("amy:bookings") ?? [];
     bookings.push(booking);
     await redis.set("amy:bookings", bookings.slice(-500));
@@ -274,12 +277,14 @@ async function handleBooking(
     // Also save to leads:all so Amy bookings appear in the leads dashboard
     try {
       const leads = await redis.get<any[]>("leads:all") ?? [];
-      const alreadyExists = leads.some((l: any) => l.email?.toLowerCase() === email.toLowerCase());
+      const alreadyExists = isCallback
+        ? leads.some((l: any) => l.phone === phone)
+        : leads.some((l: any) => l.email?.toLowerCase() === email.toLowerCase());
       if (!alreadyExists) {
         leads.push({
           name: name || "Unknown",
           company: company || "Unknown",
-          email,
+          email: isCallback ? "" : email,
           phone,
           challenge: challenge || `Amy booked — preferred time: ${timePreference}`,
           source: "amy",
@@ -303,7 +308,7 @@ async function handleBooking(
 
     await sendEmail({
       to: "info@cybercraft360.com",
-      subject: `📞 ${isEmailOnly ? "Lead info" : "Booked"}: ${name} — ${company}`,
+      subject: `📞 ${isCallback ? "Callback requested" : isEmailOnly ? "Lead info" : "Booked"}: ${name} — ${company}`,
       html: `<!DOCTYPE html><html><head><meta charset="utf-8"/></head>
 <body style="margin:0;padding:0;background:#080c14;font-family:'Segoe UI',system-ui,sans-serif;">
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#080c14;padding:32px 16px;">
@@ -332,7 +337,7 @@ async function handleBooking(
       ${[
         { label: "Name", value: name || "—", color: "#e4e6f0" },
         { label: "Company", value: company || "—", color: "#a78bfa" },
-        { label: "Email", value: `<a href="mailto:${email}" style="color:#38bdf8;text-decoration:none;">${email}</a>`, color: "#38bdf8" },
+        ...(isCallback ? [] : [{ label: "Email", value: `<a href="mailto:${email}" style="color:#38bdf8;text-decoration:none;">${email}</a>`, color: "#38bdf8" }]),
         ...(phone ? [{ label: "Phone", value: `<a href="tel:${phone}" style="color:#4ade80;text-decoration:none;">${phone}</a>`, color: "#4ade80" }] : []),
         { label: isEmailOnly ? "Request" : "Availability", value: timePreference, color: "#f59e0b" },
       ].map((row, i) => `
@@ -378,7 +383,10 @@ async function handleBooking(
   <tr><td style="padding:20px 32px;">
     <p style="margin:0 0 10px;font-size:10px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;color:rgba(255,255,255,0.3);">Your Next Steps</p>
     <div style="background:rgba(74,222,128,0.04);border:1px solid rgba(74,222,128,0.15);border-radius:10px;padding:14px 16px;">
-      ${isEmailOnly ? `
+      ${isCallback ? `
+      <p style="margin:0 0 6px;font-size:13px;color:rgba(255,255,255,0.7);">1. Call <a href="tel:${phone}" style="color:#4ade80;">${phone}</a> back at: ${timePreference}</p>
+      <p style="margin:0;font-size:13px;color:rgba(255,255,255,0.7);">2. No email was captured. Ask for it on the call.</p>
+      ` : isEmailOnly ? `
       <p style="margin:0 0 6px;font-size:13px;color:rgba(255,255,255,0.7);">1. Send a quick intro email with your calendar link</p>
       <p style="margin:0;font-size:13px;color:rgba(255,255,255,0.7);">2. Follow up with a brief video or case study relevant to their business</p>
       ` : `
@@ -488,7 +496,10 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
 
   // Email readback turns have long spoken text — give extra silence timeout so Amy
   // isn't cut off while spelling out a long email address letter by letter
-  const isEmailTurn = /\b[a-z]-[a-z]\b|dot com|at gmail|did I get that right/i.test(clean);
+  const isEmailTurn = /\b[a-z]-[a-z]\b|dot com|at gmail|did I get that right|\be-?mail\b/i.test(clean);
+  const emailHints = isEmailTurn
+    ? ` speechModel="phone_call" hints="at, dot, dot com, gmail dot com, yahoo dot com, outlook dot com, hotmail dot com, icloud dot com, underscore, dash, yes, no, that's right"`
+    : "";
   const speechTimeout = isEmailTurn ? "3" : "1";
   const gatherTimeout = isEmailTurn ? "10" : "7";
 
@@ -503,7 +514,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" timeout="${gatherTimeout}" speechTimeout="${speechTimeout}" action="${actionUrl}" method="POST">
+  <Gather input="speech" timeout="${gatherTimeout}" speechTimeout="${speechTimeout}"${emailHints} action="${actionUrl}" method="POST">
     <Play>${ttsUrl(clean)}</Play>
   </Gather>
   <Redirect method="POST">${actionUrl}&amp;silence=${silence + 1}</Redirect>
@@ -530,7 +541,10 @@ export async function POST(req: NextRequest) {
     const speechResult = (body.get("SpeechResult") as string || "").trim();
     const callSid = body.get("CallSid") as string || "unknown";
     // Twilio sends "To" = the number Amy dialed (lead's number) on outbound calls
-    const callerPhone = (body.get("To") as string || body.get("Called") as string || "").trim();
+    // Inbound: the caller is "From". Outbound: the lead we dialed is "To".
+    const callerPhone = (req.nextUrl.searchParams.get("inbound") === "true"
+      ? (body.get("From") as string || body.get("Caller") as string || "")
+      : (body.get("To") as string || body.get("Called") as string || "")).trim();
 
     const rawName = (req.nextUrl.searchParams.get("name") || "").trim();
     const hasName = rawName.length > 0 && rawName.toLowerCase() !== "there";
