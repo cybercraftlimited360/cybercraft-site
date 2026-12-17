@@ -430,18 +430,27 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 400));
 
-        const res = await fetch(provider.url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${provider.key}` },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: "system", content: systemPrompt }, ...messages],
-            max_tokens: 260,
-            temperature: 0.85,
-            stream: false,
-          }),
-          signal: AbortSignal.timeout(8000),
-        });
+        let res: Response;
+        try {
+          res = await fetch(provider.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${provider.key}` },
+            body: JSON.stringify({
+              model,
+              messages: [{ role: "system", content: systemPrompt }, ...messages],
+              // gpt-oss reasons before answering and reasoning tokens count toward max_tokens,
+              // so a small cap leaves the spoken reply empty
+              max_tokens: model.startsWith("gpt-oss") ? 1200 : 260,
+              ...(model.startsWith("gpt-oss") ? { reasoning_effort: "low" } : {}),
+              temperature: 0.85,
+              stream: false,
+            }),
+            signal: AbortSignal.timeout(6000),
+          });
+        } catch (err) {
+          console.error(`[Amy] ${provider.name}/${model} request failed:`, String(err));
+          break;
+        }
 
         if (res.status === 429) {
           const retryAfter = res.headers.get("retry-after");
