@@ -2,13 +2,13 @@
 import { signTtsUrl } from "@/lib/tts-sign";
 import { verifyTwilioSignature } from "@/lib/twilio-verify";
 
-export async function GET(req: NextRequest) {
+async function handle(req: NextRequest, params: Record<string, string>) {
   // Twilio HMAC-SHA1 signature validation — hard-block mode
   const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
   if (twilioAuthToken) {
     const sig = req.headers.get("x-twilio-signature") ?? "";
     const url = `https://cybercraft360.com${req.nextUrl.pathname}${req.nextUrl.search}`;
-    if (!verifyTwilioSignature(twilioAuthToken, sig, url, {})) {
+    if (!verifyTwilioSignature(twilioAuthToken, sig, url, params)) {
       console.warn("[Amy twiml] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
       return new NextResponse("Forbidden", { status: 403 });
     }
@@ -56,6 +56,13 @@ export async function GET(req: NextRequest) {
   });
 }
 
+export async function GET(req: NextRequest) {
+  return handle(req, {});
+}
+
 export async function POST(req: NextRequest) {
-  return GET(req);
+  const body = await req.formData().catch(() => new FormData());
+  const params: Record<string, string> = {};
+  body.forEach((v, k) => { if (typeof v === "string") params[k] = v; });
+  return handle(req, params);
 }
