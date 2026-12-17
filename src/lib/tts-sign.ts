@@ -5,7 +5,8 @@ const WINDOW_SECONDS = 600; // 10-minute window; covers TwiML generation → Twi
 export function signTtsUrl(text: string, base: string, secret: string): string {
   const window = Math.floor(Date.now() / 1000 / WINDOW_SECONDS);
   const token = crypto.createHmac("sha256", secret).update(`${window}:${text}`).digest("hex");
-  return `${base}/api/amy/tts?text=${encodeURIComponent(text)}&token=${token}`;
+  // &amp; because the result is embedded in TwiML XML; a bare & makes Twilio reject the document
+  return `${base}/api/amy/tts?text=${encodeURIComponent(text)}&amp;token=${token}`;
 }
 
 export function verifyTtsToken(text: string, token: string, secret: string): boolean {
