@@ -1,5 +1,5 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
-import { signTtsUrl } from "@/lib/tts-sign";
+import { speak } from "@/lib/amy-speech";
 import { verifyTwilioSignature } from "@/lib/twilio-verify";
 
 async function handle(req: NextRequest, params: Record<string, string>) {
@@ -41,12 +41,12 @@ async function handle(req: NextRequest, params: Record<string, string>) {
   // For outbound calls, play a personalized voicemail when nobody answers
   const fallbackTwiml = isInbound
     ? `<Redirect method="POST">${actionUrl}&amp;stage=opening&amp;silence=1</Redirect>`
-    : `<Play>${signTtsUrl(voicemailText, base, ttsSecret)}</Play><Hangup/>`;
+    : `${speak(voicemailText, base, ttsSecret)}<Hangup/>`;
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" timeout="5" speechTimeout="1" action="${actionUrl}&amp;stage=opening" method="POST">
-    <Play>${signTtsUrl(greeting, base, ttsSecret)}</Play>
+    ${speak(greeting, base, ttsSecret)}
   </Gather>
   ${fallbackTwiml}
 </Response>`;

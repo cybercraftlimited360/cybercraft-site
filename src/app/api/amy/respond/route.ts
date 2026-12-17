@@ -1,7 +1,7 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { redis } from "@/lib/redis";
 import { sendEmail } from "@/lib/mailer";
-import { signTtsUrl } from "@/lib/tts-sign";
+import { speak } from "@/lib/amy-speech";
 import { verifyTwilioSignature } from "@/lib/twilio-verify";
 
 type Message = { role: string; content: string };
@@ -492,7 +492,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
     .replace(/\[BOOK_EMAIL:[^\]]*\]/gi, "")
     .trim();
 
-  const ttsUrl = (text: string) => signTtsUrl(text, base, ttsSecret);
+  const say = (text: string) => speak(text, base, ttsSecret);
 
   // Email readback turns have long spoken text — give extra silence timeout so Amy
   // isn't cut off while spelling out a long email address letter by letter
@@ -506,7 +506,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
   if (shouldEnd) {
     return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Play>${ttsUrl(clean)}</Play>
+  ${say(clean)}
   <Pause length="1"/>
   <Hangup/>
 </Response>`;
@@ -515,7 +515,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" timeout="${gatherTimeout}" speechTimeout="${speechTimeout}"${emailHints} action="${actionUrl}" method="POST">
-    <Play>${ttsUrl(clean)}</Play>
+    ${say(clean)}
   </Gather>
   <Redirect method="POST">${actionUrl}&amp;silence=${silence + 1}</Redirect>
 </Response>`;
@@ -822,10 +822,10 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
     console.error("[Amy respond] error:", err);
     const fallbackBase = process.env.NEXT_PUBLIC_SITE_URL || "https://cybercraft360.com";
     const fallbackSecret = process.env.ADMIN_SECRET || "";
-    const fallbackTts = signTtsUrl("Hey, my connection's acting up — really sorry about that. Someone from CyberCraft360 will follow up with you shortly. Really appreciate your time!", fallbackBase, fallbackSecret);
+    const fallbackTts = speak("Hey, my connection's acting up — really sorry about that. Someone from CyberCraft360 will follow up with you shortly. Really appreciate your time!", fallbackBase, fallbackSecret);
     return new NextResponse(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Play>${fallbackTts}</Play>
+  ${fallbackTts}
   <Hangup/>
 </Response>`, { headers: { "Content-Type": "text/xml" } });
   }
