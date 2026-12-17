@@ -52,7 +52,7 @@ async function handle(req: NextRequest, params: Record<string, string>) {
 </Response>`;
 
   return new NextResponse(twiml, {
-    headers: { "Content-Type": "text/xml" },
+    headers: { "Content-Type": "text/xml", "X-Amy-Build": (process.env.VERCEL_GIT_COMMIT_SHA || "local").slice(0, 7) },
   });
 }
 

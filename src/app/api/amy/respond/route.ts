@@ -3,6 +3,21 @@ import { redis } from "@/lib/redis";
 import { sendEmail } from "@/lib/mailer";
 import { speak } from "@/lib/amy-speech";
 import { verifyTwilioSignature } from "@/lib/twilio-verify";
+import {
+  captureStep, newCaptureState, startEmailCapture, gateBooking, parseBookTag, replyAsksForEmail, normalizeCallerId,
+  isValidEmail, stripSignals, claimsBooked, type CaptureState,
+} from "@/lib/amy-capture";
+import { createBooking, savePartialLead, type BookingStore } from "@/lib/amy-booking";
+import { logEvent, shortSid, debugRaw } from "@/lib/amy-log";
+
+const CEREBRAS_URL = process.env.CEREBRAS_API_URL || "https://api.cerebras.ai/v1/chat/completions";
+
+const bookingStore: BookingStore = {
+  get: <T,>(k: string) => redis.get<T>(k),
+  set: (k, v) => redis.set(k, v as never),
+  setIfAbsent: async (k, v, ttl) => (await redis.set(k, v as never, { nx: true, ex: ttl })) === "OK",
+  del: (k) => redis.del(k),
+};
 
 type Message = { role: string; content: string };
 
@@ -13,15 +28,6 @@ interface SavedCall {
   booked: boolean;
   name: string;
   company: string;
-}
-
-interface Booking {
-  name: string;
-  company: string;
-  email: string;
-  timePreference: string;
-  callSid: string;
-  bookedAt: string;
 }
 
 const BASE_SYSTEM = `You are Amy. You work for CyberCraft360, an AI agency serving businesses across the United States. You are Saad's personal assistant — his right hand. You handle everything: qualifying leads, answering questions, and booking strategy calls directly. You do not send people to websites. You handle it on the call.
@@ -73,17 +79,17 @@ When they say yes to a call, do this naturally across a few turns — one thing 
 
 First, get their email. Something like "What's the best email for the calendar invite?" — then stop and wait.
 
-Once they give it, read it back to confirm. Spell it out so there's no mistake: "So that's j-o-h-n at gmail dot com?" — then wait for them to say yes.
+You never spell, read back, repeat, or guess an email address or phone number yourself. The phone system captures it, reads it back to the caller, and confirms it. When that is done you'll get a [CONTEXT: EMAIL CONFIRMED...] note. Until you get that note, the email is NOT confirmed and you must not book anything.
 
-After they confirm, ask about timing. Get specific — something like "What day works best this week, and morning or afternoon?" — wait for their answer. If they say something vague like "mornings," follow up with "Got it — any particular day? Tuesday or Wednesday?" Get at least a day + time of day so Saad can send a real invite.
+After the email is confirmed, ask about timing. Get specific — something like "What day works best this week, and morning or afternoon?" — wait for their answer. If they say something vague like "mornings," follow up with "Got it — any particular day? Tuesday or Wednesday?" Get at least a day + time of day so Saad can send a real invite.
 
 Then check if they have anything else before you go. Keep it natural — "Anything else on your mind before I let you go?" — wait for their response.
 
-Once they're done, close it warmly. Something like "You're all set — I'm sending that confirmation over now. Saad does every call personally so you'll hear from him directly. Talk soon!" Then add [BOOK_EMAIL: their@email.com | day + time preference] [END_CALL] at the end.
+Once they're done, close it warmly. Something like "You're all set — Saad does every call personally, so you'll hear from him directly with the details. Talk soon!" Then add [BOOK_EMAIL: confirmed | day + time preference] [END_CALL] at the end. Write "confirmed" literally; the system uses the email the caller confirmed. The booking is only real if the system saves it, so never promise more than "you'll hear from Saad."
 
 Important: ask ONE thing per response. Never stack questions. Never say goodbye and [END_CALL] before you've gotten their email, confirmed it, asked about timing, and checked for other questions.
 
-If they won't book a call, get their email anyway so Saad can send them something useful. Read it back to confirm, then close with [BOOK_EMAIL: their@email.com | email only] [END_CALL].
+If they won't book a call, get their email anyway so Saad can send them something useful. Once the system confirms it, close with [BOOK_EMAIL: confirmed | email only] [END_CALL].
 
 If you still can't get their email right after two tries (phone speech recognition is bad at spelled emails), stop trying. Say something like "No worries at all — Saad can just call you back on the number you're calling from. What day and time works?" Get a day plus morning or afternoon, then close warmly with [BOOK_EMAIL: callback | day + time] [END_CALL]. Always try for the email first; use callback only when the email isn't working or they'd rather just get a call.
 
@@ -118,9 +124,9 @@ If you still can't get their email right after two tries (phone speech recogniti
 - **NEVER ask what kind of business they're in.** You already know their company — use it.
 - **NEVER say "biggest challenge" or "pain point."** Vary your probes every time.
 - **NEVER use [END_CALL] because you didn't understand something** or got interrupted. Always ask for clarification first.
-- **NEVER assume an email is correct** without reading it back letter by letter first and getting confirmation.
+- **NEVER spell out, read back, or guess an email address or phone number.** The system does that and confirms it with the caller. Just ask for it once, and carry on when you get the confirmed note.
 - **NEVER ask the same question twice.** If someone skips, deflects, or refuses to answer something, move on. Don't circle back to it.
-- When the conversation is clearly over, put [END_CALL] at the very end. If you collected their email for booking, put [BOOK_EMAIL: email | time] before [END_CALL].`;
+- When the conversation is clearly over, put [END_CALL] at the very end. If the system confirmed their email for booking, put [BOOK_EMAIL: confirmed | time] before [END_CALL]. For a callback request use [BOOK_EMAIL: callback | day + time].`;
 
 // Industry-specific knowledge Amy uses to open with tailored questions
 const INDUSTRY_PLAYBOOKS: Record<string, { painPoints: string[]; opener: string; questions: string[] }> = {
@@ -231,7 +237,7 @@ async function generateCallSummary(history: Message[], name: string, company: st
       .filter(m => !m.content?.startsWith("[CONTEXT:"))
       .map(m => `${m.role === "user" ? "Lead" : "Amy"}: ${m.content}`)
       .join("\n");
-    const res = await fetch("https://api.cerebras.ai/v1/chat/completions", {
+    const res = await fetch(CEREBRAS_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${cerebrasKey}` },
       body: JSON.stringify({
@@ -250,61 +256,19 @@ async function generateCallSummary(history: Message[], name: string, company: st
   } catch { return ""; }
 }
 
-async function handleBooking(
-  reply: string,
-  name: string,
-  company: string,
-  callSid: string,
-  phone: string,
-  challenge: string,
-  history: Message[],
-) {
+// The booking is already saved (createBooking). This only emails Saad the details.
+async function notifyBooking(p: {
+  name: string; company: string; email: string; phone: string; emailVerified: boolean; phoneVerified: boolean;
+  kind: "email" | "email_only" | "callback"; timePreference: string; callSid: string; challenge: string; history: Message[];
+}) {
   try {
-    const match = reply.match(/\[BOOK_EMAIL:\s*([^\|]+)\|([^\]]+)\]/i);
-    if (!match) return;
-    const email = match[1].trim();
-    const timePreference = match[2].trim();
+    const { name, company, email, phone, timePreference, callSid, challenge, history } = p;
+    const isCallback = p.kind === "callback";
+    const isEmailOnly = p.kind === "email_only";
 
-    // Callback mode: no usable email, but we have the caller's number to ring back
-    const isCallback = /^callback$/i.test(email) && !!phone;
-    if (!isCallback && (!email || !email.includes("@"))) return;
-
-    const booking: Booking = { name, company, email: isCallback ? "" : email, timePreference, callSid, bookedAt: new Date().toISOString() };
-    const bookings = await redis.get<Booking[]>("amy:bookings") ?? [];
-    bookings.push(booking);
-    await redis.set("amy:bookings", bookings.slice(-500));
-
-    // Also save to leads:all so Amy bookings appear in the leads dashboard
-    try {
-      const leads = await redis.get<any[]>("leads:all") ?? [];
-      const alreadyExists = isCallback
-        ? leads.some((l: any) => l.phone === phone)
-        : leads.some((l: any) => l.email?.toLowerCase() === email.toLowerCase());
-      if (!alreadyExists) {
-        leads.push({
-          name: name || "Unknown",
-          company: company || "Unknown",
-          email: isCallback ? "" : email,
-          phone,
-          challenge: challenge || `Amy booked — preferred time: ${timePreference}`,
-          source: "amy",
-          capturedAt: new Date().toISOString(),
-          score: 85,
-          followUpStatus: "pending",
-          callSid,
-        });
-        await redis.set("leads:all", leads);
-      }
-    } catch { /* non-critical */ }
-
-    // Track booking count in stats
-    redis.hincrby("amy:stats", "totalBookings", 1).catch(() => {});
-
-    // Generate call summary in parallel with email build
     const summary = await generateCallSummary(history, name, company);
 
     const ct = new Date().toLocaleString("en-US", { timeZone: "America/Chicago", dateStyle: "full", timeStyle: "short" });
-    const isEmailOnly = /email only/i.test(timePreference);
 
     await sendEmail({
       to: "info@cybercraft360.com",
@@ -337,8 +301,8 @@ async function handleBooking(
       ${[
         { label: "Name", value: name || "—", color: "#e4e6f0" },
         { label: "Company", value: company || "—", color: "#a78bfa" },
-        ...(isCallback ? [] : [{ label: "Email", value: `<a href="mailto:${email}" style="color:#38bdf8;text-decoration:none;">${email}</a>`, color: "#38bdf8" }]),
-        ...(phone ? [{ label: "Phone", value: `<a href="tel:${phone}" style="color:#4ade80;text-decoration:none;">${phone}</a>`, color: "#4ade80" }] : []),
+        ...(isCallback ? [] : [{ label: "Email", value: `<a href="mailto:${email}" style="color:#38bdf8;text-decoration:none;">${email}</a>${p.emailVerified ? " (confirmed by caller)" : " (NOT verified)"}`, color: "#38bdf8" }]),
+        ...(phone ? [{ label: "Phone", value: `<a href="tel:${phone}" style="color:#4ade80;text-decoration:none;">${phone}</a>${p.phoneVerified ? " (confirmed by caller)" : " (caller ID, not verified)"}`, color: "#4ade80" }] : []),
         { label: isEmailOnly ? "Request" : "Availability", value: timePreference, color: "#f59e0b" },
       ].map((row, i) => `
       <tr style="${i > 0 ? "border-top:1px solid rgba(255,255,255,0.05);" : ""}">
@@ -425,7 +389,7 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
   const providers: Provider[] = [
     ...(cerebrasKey ? [{
       name: "Cerebras",
-      url: "https://api.cerebras.ai/v1/chat/completions",
+      url: CEREBRAS_URL,
       key: cerebrasKey,
       models: ["gpt-oss-120b", "gemma-4-31b"],
     }] : []),
@@ -450,7 +414,7 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
               // so a small cap leaves the spoken reply empty
               max_tokens: model.startsWith("gpt-oss") ? 1200 : 260,
               ...(model.startsWith("gpt-oss") ? { reasoning_effort: "low" } : {}),
-              temperature: 0.85,
+              temperature: Number(process.env.AMY_TEMPERATURE ?? 0.5),
               stream: false,
             }),
             signal: AbortSignal.timeout(6000),
@@ -485,7 +449,14 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
   throw new Error("All AI providers exhausted");
 }
 
-function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, firstName: string, base: string, ttsSecret: string, silence = 0): string {
+type Expect = "email" | "phone" | "yesno" | "free";
+interface TwimlOpts { silence?: number; expect?: Expect; dtmf?: boolean }
+
+const EMAIL_HINTS = "at, dot, dot com, gmail dot com, yahoo dot com, outlook dot com, hotmail dot com, icloud dot com, underscore, dash, yes, no, that's right";
+const YESNO_HINTS = "yes, no, correct, incorrect, that's right, that's wrong, exactly, nope, not quite";
+
+function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, firstName: string, base: string, ttsSecret: string, opts: TwimlOpts = {}): string {
+  const silence = opts.silence ?? 0;
   // Strip internal signals before speaking
   const clean = spokenText
     .replace(/\[END_CALL\]/gi, "")
@@ -494,14 +465,14 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
 
   const say = (text: string) => speak(text, base, ttsSecret);
 
-  // Email readback turns have long spoken text — give extra silence timeout so Amy
-  // isn't cut off while spelling out a long email address letter by letter
-  const isEmailTurn = /\b[a-z]-[a-z]\b|dot com|at gmail|did I get that right|\be-?mail\b/i.test(clean);
-  const emailHints = isEmailTurn
-    ? ` speechModel="phone_call" hints="at, dot, dot com, gmail dot com, yahoo dot com, outlook dot com, hotmail dot com, icloud dot com, underscore, dash, yes, no, that's right"`
-    : "";
-  const speechTimeout = isEmailTurn ? "3" : "1";
-  const gatherTimeout = isEmailTurn ? "10" : "7";
+  // What the next caller answer should look like decides the Gather settings. Spelled emails and
+  // phone numbers need longer pauses than a yes/no. The speech provider itself is left unchanged.
+  const autoEmail = /\b[a-z]-[a-z]\b|dot com|at gmail|did I get that right|\be-?mail\b/i.test(clean);
+  const expect: Expect = opts.expect ?? (autoEmail ? "email" : "free");
+  let input = "speech", gatherTimeout = "7", speechTimeout = "1", extra = "";
+  if (expect === "email") { gatherTimeout = "10"; speechTimeout = "3"; extra = ` speechModel="phone_call" hints="${EMAIL_HINTS}"`; }
+  else if (expect === "phone") { gatherTimeout = "10"; speechTimeout = "3"; if (opts.dtmf) { input = "dtmf speech"; extra = ` finishOnKey="#"`; } }
+  else if (expect === "yesno") { extra = ` hints="${YESNO_HINTS}"`; }
 
   if (shouldEnd) {
     return `<?xml version="1.0" encoding="UTF-8"?>
@@ -514,7 +485,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" timeout="${gatherTimeout}" speechTimeout="${speechTimeout}"${emailHints} action="${actionUrl}" method="POST">
+  <Gather input="${input}" timeout="${gatherTimeout}" speechTimeout="${speechTimeout}"${extra} action="${actionUrl}" method="POST">
     ${say(clean)}
   </Gather>
   <Redirect method="POST">${actionUrl}&amp;silence=${silence + 1}</Redirect>
@@ -522,6 +493,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
 }
 
 export async function POST(req: NextRequest) {
+  const t0 = Date.now();
   try {
     const body = await req.formData();
 
@@ -540,6 +512,9 @@ export async function POST(req: NextRequest) {
 
     const speechResult = (body.get("SpeechResult") as string || "").trim();
     const callSid = body.get("CallSid") as string || "unknown";
+    const digits = ((body.get("Digits") as string) || "").trim();
+    const confRaw = parseFloat((body.get("Confidence") as string) || "");
+    const confidence = Number.isFinite(confRaw) ? confRaw : undefined;
     // Twilio sends "To" = the number Amy dialed (lead's number) on outbound calls
     // Inbound: the caller is "From". Outbound: the lead we dialed is "To".
     const callerPhone = (req.nextUrl.searchParams.get("inbound") === "true"
@@ -566,16 +541,24 @@ export async function POST(req: NextRequest) {
       const prompts = ["Hey, are you still there?", "I'm still here whenever you're ready. Just say something and I'll pick right up."];
       const done = silence > prompts.length;
       const line = done ? "Looks like I lost you. Feel free to call us back anytime. Take care!" : prompts[silence - 1];
-      return new NextResponse(buildTwiml(line, done, silentAction, firstName, base, ttsSecret, silence), { headers: { "Content-Type": "text/xml" } });
+      return new NextResponse(buildTwiml(line, done, silentAction, firstName, base, ttsSecret, { silence }), { headers: { "Content-Type": "text/xml" } });
     }
 
     const historyKey = `amy:call:${callSid}`;
+    const capKey = `amy:cap:${callSid}`;
 
-    const [rawHistory, learningsContext] = await Promise.all([
+    const [rawHistory, learningsContext, rawCap] = await Promise.all([
       redis.get<Message[]>(historyKey),
       loadCallExamples(),
+      redis.get<CaptureState>(capKey),
     ]);
     const history = rawHistory ?? [];
+    let cap: CaptureState = rawCap ?? newCaptureState(normalizeCallerId(callerPhone));
+    if (!cap.phone.callerId) cap.phone.callerId = normalizeCallerId(callerPhone);
+    const words = speechResult.split(/\s+/).filter(Boolean).length;
+    const logTurn = (extra: Record<string, unknown>) =>
+      logEvent("amy_turn", { sid: shortSid(callSid), stage: stage || "main", inbound: isInbound, conf: confidence, words, dtmf: !!digits, lang: cap.lang, email: cap.email.status, phone: cap.phone.status, ms: Date.now() - t0, ...extra });
+    debugRaw(callerPhone, callSid, "speech", speechResult);
     const industryContext = getIndustryContext(challenge);
     const systemPrompt = BASE_SYSTEM + industryContext + learningsContext;
 
@@ -656,14 +639,37 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
     if (speechResult) {
       history.push({ role: "user", content: speechResult });
     }
+    cap.meta = { name, company, challenge };
 
-    // Barge-in detection — caller spoke while Amy was talking, speech is garbled/short
-    // Twilio captures partial speech during playback; result is often 1-3 words or noise
-    const isBargein = speechResult.length > 0 && speechResult.split(/\s+/).length <= 3 && history.length > 2;
-    if (isBargein) {
+    const respondSay = (text: string, expect: Expect, dtmf?: boolean) =>
+      new NextResponse(buildTwiml(text, false, actionUrl, firstName, base, ttsSecret, { expect, dtmf }), { headers: { "Content-Type": "text/xml" } });
+    const saveTurn = () => Promise.all([redis.set(capKey, cap, { ex: 3600 }), redis.set(historyKey, history.slice(-24), { ex: 3600 })]);
+
+    // 1) Contact details are captured, parsed and confirmed by code. The LLM never spells or saves them.
+    const step = captureStep(cap, { text: speechResult, digits, confidence });
+    cap = step.state;
+    cap.meta = { name, company, challenge };
+    if (step.action.type === "say") {
+      history.push({ role: "assistant", content: step.action.text });
+      await saveTurn();
+      logTurn({ action: "say", ...step.log });
+      return respondSay(step.action.text, step.action.expect, step.action.dtmf);
+    }
+    let contextNote = step.action.note;
+    if (contextNote && cap.pending) {
+      const tagKind = cap.pending.kind === "callback" ? "callback" : "confirmed";
+      contextNote += ` The caller already gave the timing (${cap.pending.time}). Close the booking now with [BOOK_EMAIL: ${tagKind} | ${cap.pending.time}] [END_CALL].`;
+      cap.pending = undefined;
+    }
+
+    // 2) Garbled speech means filler noise or very low confidence. Short answers like "yes" or "correct" are valid.
+    const garbled = speechResult.length > 0 && history.length > 2 &&
+      (/^(uh+|um+|hm+|mm+|ah+|er+|huh)[\s.!?,]*$/i.test(speechResult) || (confidence !== undefined && confidence < 0.3 && words <= 2));
+    if (garbled) {
       const bargeinReply = `Sorry, I didn't quite catch that — could you say it again?`;
       history.push({ role: "assistant", content: bargeinReply });
-      await redis.set(historyKey, history.slice(-24), { ex: 3600 });
+      await saveTurn();
+      logTurn({ action: "garbled" });
       return new NextResponse(buildTwiml(bargeinReply, false, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
     }
 
@@ -678,50 +684,95 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       return new NextResponse(buildTwiml(callbackReply, false, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
     }
 
-    const reply = await callLLM(history, systemPrompt);
-    const shouldEnd = /\[END_CALL\]/i.test(reply);
-    let hasBooking = /\[BOOK_EMAIL:/i.test(reply);
+    const llmHistory = contextNote ? [...history, { role: "user", content: `[CONTEXT: ${contextNote}]` }] : history;
+    const llmStart = Date.now();
+    const reply = await callLLM(llmHistory, systemPrompt);
+    const llmMs = Date.now() - llmStart;
+    let spoken = reply;
+    let shouldEnd = /\[END_CALL\]/i.test(reply);
+    const tag = parseBookTag(reply);
+    let bookingOk = false;
 
     history.push({ role: "assistant", content: reply });
 
-    // Track confirmed email and time preference across turns
-    const stateKey = `amy:state:${callSid}`;
-    const callState = await redis.get<{ email?: string; time?: string }>(stateKey) ?? {};
+    // If the LLM just asked for an email, the next caller turn is handled by the capture state machine.
+    if (!tag && replyAsksForEmail(stripSignals(reply))) cap = startEmailCapture(cap);
 
-    // Parse email from user's speech (handles "saad at gmail dot com", "saad@gmail.com", etc.)
-    function parseEmailFromSpeech(text: string): string | null {
-      // Direct email format
-      const direct = text.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i);
-      if (direct) return direct[0].toLowerCase();
-      // Spoken format: "word at word dot com" or "word at word dot com dot au" etc.
-      const spoken = text.match(/([a-z0-9][\w.+-]*)\s+at\s+([a-z0-9][\w-]*)\s+dot\s+([a-z]{2,})(?:\s+dot\s+([a-z]{2,}))?/i);
-      if (spoken) {
-        const local = spoken[1].replace(/\s+/g, "").toLowerCase();
-        const domain = spoken[2].replace(/\s+/g, "").toLowerCase();
-        const tld = spoken[4] ? `${spoken[3]}.${spoken[4]}` : spoken[3];
-        return `${local}@${domain}.${tld.toLowerCase()}`;
+    // 3) Booking protection: only confirmed contact details are used, and success is only claimed after the record is saved.
+    if (tag) {
+      type Attempt = { email?: string; phone?: string; emailVerified: boolean; phoneVerified: boolean };
+      let attempt: Attempt | null = null;
+      if (cap.lang === "other") {
+        // Code-led confirmation is English only, so contact details cannot be verified on this call. Never book.
+        // Keep what we heard as an unverified partial lead and hand the caller to a human instead.
+        const tagged = reply.match(/\[BOOK_EMAIL:\s*([^|\]]*)\|/i)?.[1].trim().toLowerCase() ?? "";
+        if (isValidEmail(tagged) && !cap.email.confirmed) cap.email.candidate = tagged;
+        let closing = "";
+        try {
+          closing = stripSignals(await callLLM([
+            ...history.slice(0, -1),
+            { role: "user", content: `[CONTEXT: The caller is not speaking English, so their contact details cannot be confirmed automatically. Do NOT say anything is booked, scheduled or confirmed. In the caller's own language, say that Saad will personally call to confirm the details, thank them, and say goodbye. Output only the spoken goodbye, no tags.]` },
+          ], systemPrompt));
+        } catch { /* fall back to the English line below */ }
+        spoken = closing || "Thank you so much for calling. Saad will personally follow up with you to confirm everything. Have a great day!";
+        shouldEnd = true;
+        history[history.length - 1] = { role: "assistant", content: spoken };
+        logTurn({ action: "non_english_handoff", kind: tag.kind, llmMs });
+      } else {
+        const gate = gateBooking(cap, tag);
+        if (!gate.ok) {
+          cap = gate.state;
+          if (gate.action.type === "say") {
+            history.pop();
+            history.push({ role: "assistant", content: gate.action.text });
+            await saveTurn();
+            logTurn({ action: "booking_blocked", kind: tag.kind, llmMs });
+            return respondSay(gate.action.text, gate.action.expect, gate.action.dtmf);
+          }
+        } else {
+          attempt = {
+            email: gate.contact.email, phone: gate.contact.phone,
+            emailVerified: !!gate.contact.email && gate.contact.email === cap.email.confirmed,
+            phoneVerified: !!gate.contact.phone && gate.contact.phone === cap.phone.confirmed,
+          };
+        }
       }
-      return null;
+      if (attempt) {
+        const r = await createBooking(bookingStore, {
+          callSid, name, company, kind: tag.kind, email: attempt.email, emailVerified: attempt.emailVerified,
+          phone: attempt.phone, phoneVerified: attempt.phoneVerified, timePreference: tag.time, challenge,
+        });
+        if (r.ok) {
+          bookingOk = true;
+          cap.bookingId = r.id;
+          if (!r.duplicate) {
+            redis.hincrby("amy:stats", "totalBookings", 1).catch(() => {});
+            notifyBooking({
+              name, company, email: attempt.email ?? "", phone: attempt.phone ?? "", emailVerified: attempt.emailVerified,
+              phoneVerified: attempt.phoneVerified, kind: tag.kind, timePreference: tag.time, callSid, challenge, history,
+            }).catch(() => {});
+          }
+        } else {
+          spoken = "I'm sorry, I'm having trouble saving that on my end. Saad will follow up with you directly. Thanks so much for your time!";
+          shouldEnd = true;
+          history[history.length - 1] = { role: "assistant", content: spoken };
+        }
+        logTurn({ action: "booking", ok: r.ok, duplicate: r.ok ? r.duplicate : undefined, kind: tag.kind, llmMs });
+      }
     }
 
-    const parsedEmail = parseEmailFromSpeech(speechResult);
-    if (parsedEmail) callState.email = parsedEmail;
-
-    // Detect time preference from user's message — capture day + time if mentioned
-    const lastUser = speechResult.toLowerCase();
-    const dayMatch = lastUser.match(/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b/i);
-    const timeOfDay = /morning/i.test(lastUser) ? "morning" : /afternoon/i.test(lastUser) ? "afternoon" : /evening/i.test(lastUser) ? "evening" : null;
-    if (dayMatch || timeOfDay) {
-      const parts = [dayMatch?.[1], timeOfDay].filter(Boolean);
-      callState.time = parts.join(" ") || callState.time || "flexible";
-    } else if (/anytime|flexible|any time/i.test(lastUser)) {
-      callState.time = "flexible";
+    // Never let Amy say the appointment is booked unless the booking record was actually saved.
+    if (!bookingOk && claimsBooked(stripSignals(spoken))) {
+      spoken = shouldEnd
+        ? "Thanks so much for your time today. Saad will follow up with you directly."
+        : "Let me make sure I have everything I need before I lock that in. Is there anything else you'd like to add?";
+      history[history.length - 1] = { role: "assistant", content: spoken };
     }
 
-    await redis.set(stateKey, callState, { ex: 3600 });
+    await saveTurn();
+    logTurn({ action: "llm", llmMs, tag: tag?.kind, booked: bookingOk, ended: shouldEnd });
 
-    await redis.set(historyKey, history.slice(-24), { ex: 3600 });
-
+    const hasBooking = bookingOk;
     if (shouldEnd) {
       redis.hincrby("amy:stats", "totalCalls", 1).catch(() => {});
       saveCall(history, hasBooking, name, company).catch(() => {});
@@ -743,13 +794,15 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       callLog.push({ ...callLogEntry, loggedAt: new Date().toISOString() });
       redis.set("amy:call-log", callLog.slice(-500)).catch(() => {});
 
-      // If LLM forgot to emit [BOOK_EMAIL] but we captured email during the call, book anyway
-      if (!hasBooking && callState.email) {
-        const syntheticReply = `[BOOK_EMAIL: ${callState.email} | ${callState.time ?? "flexible"}]`;
-        handleBooking(syntheticReply, name, company, callSid, callerPhone, challenge, history).catch(() => {});
-        hasBooking = true;
-      } else if (hasBooking) {
-        handleBooking(reply, name, company, callSid, callerPhone, challenge, history).catch(() => {});
+      // No booking: keep what we heard as a partial lead, never marked verified
+      if (!hasBooking) {
+        await savePartialLead(bookingStore, {
+          callSid, name, company, challenge,
+          emailCandidate: cap.email.confirmed ?? cap.email.candidate,
+          phoneCandidate: cap.phone.confirmed ?? cap.phone.candidate ?? (history.length >= 4 ? cap.phone.callerId : undefined),
+          emailVerified: !!cap.email.confirmed,
+          phoneVerified: !!cap.phone.confirmed,
+        }).catch(() => {});
       }
 
       // Send transcript email for ALL calls (booked or not) so every conversation is visible
@@ -816,7 +869,7 @@ DO NOT ask about their business, challenges, or anything work-related yet. Just 
       redis.set("amy:call-log", log.slice(-500)).catch(() => {});
     }
 
-    return new NextResponse(buildTwiml(reply, shouldEnd, actionUrl, firstName, base, ttsSecret), { headers: { "Content-Type": "text/xml" } });
+    return new NextResponse(buildTwiml(spoken, shouldEnd, actionUrl, firstName, base, ttsSecret, { expect: cap.email.status === "awaiting_email" ? "email" : undefined }), { headers: { "Content-Type": "text/xml" } });
 
   } catch (err) {
     console.error("[Amy respond] error:", err);
