@@ -204,7 +204,12 @@ export async function POST(req: NextRequest) {
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const token = req.headers.get("x-admin-token");
+  const secret = process.env.ADMIN_SECRET;
+  if (!token || !secret || token !== Buffer.from(`cc360:${secret}:v2`).toString("base64")) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
   const leads = await redis.get<any[]>("leads:all") ?? [];
   return NextResponse.json(leads.reverse());
 }
