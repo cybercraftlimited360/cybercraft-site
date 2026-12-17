@@ -33,8 +33,12 @@ export default function AdminSchedulePage() {
   const [newBlock, setNewBlock] = useState("");
   const [tab, setTab]       = useState<"availability" | "bookings">("bookings");
 
+  function adminToken(s: string) {
+    return btoa(`cc360:${s}:v2`);
+  }
+
   async function login() {
-    const res = await fetch(`/api/admin/availability?secret=${secret}`);
+    const res = await fetch("/api/admin/availability", { headers: { "x-admin-token": adminToken(secret) } });
     if (!res.ok) { setMsg("Wrong password."); return; }
     const data = await res.json();
     setAvail(data);
@@ -43,16 +47,16 @@ export default function AdminSchedulePage() {
   }
 
   async function loadBookings(s: string) {
-    const res = await fetch(`/api/bookings?secret=${s}`);
+    const res = await fetch("/api/bookings", { headers: { "x-admin-token": adminToken(s) } });
     if (res.ok) { const d = await res.json(); setBookings(d.bookings ?? []); }
   }
 
   async function saveAvail() {
     if (!avail) return;
     setSaving(true);
-    const res = await fetch(`/api/admin/availability?secret=${secret}`, {
+    const res = await fetch("/api/admin/availability", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-admin-token": adminToken(secret) },
       body: JSON.stringify(avail),
     });
     setSaving(false);

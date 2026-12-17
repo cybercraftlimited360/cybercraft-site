@@ -2,6 +2,7 @@
 import { redis } from "@/lib/redis";
 import { sendEmail } from "@/lib/mailer";
 import { signTtsUrl } from "@/lib/tts-sign";
+import { verifyTwilioSignature } from "@/lib/twilio-verify";
 
 type Message = { role: string; content: string };
 
@@ -232,7 +233,7 @@ async function generateCallSummary(history: Message[], name: string, company: st
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${cerebrasKey}` },
       body: JSON.stringify({
-        model: "llama-3.3-70b",
+        model: "gpt-oss-120b",
         messages: [{
           role: "user",
           content: `You are summarizing an AI sales call. The lead is ${name} at ${company}.\n\nTranscript:\n${transcript}\n\nWrite a 3-bullet summary for the salesperson (Saad) who will follow up:\n• What the lead does / their situation\n• What problem they mentioned or resonated with\n• Their attitude / how warm they are\n\nBe specific. 1 sentence per bullet. No intro, no outro.`,
@@ -418,7 +419,7 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
       name: "Cerebras",
       url: "https://api.cerebras.ai/v1/chat/completions",
       key: cerebrasKey,
-      models: ["llama-3.3-70b", "gemma-4-31b"],
+      models: ["gpt-oss-120b", "gemma-4-31b"],
     }] : []),
   ];
 
@@ -436,9 +437,10 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
             model,
             messages: [{ role: "system", content: systemPrompt }, ...messages],
             max_tokens: 260,
-            temperature: 0.95,
+            temperature: 0.85,
             stream: false,
           }),
+          signal: AbortSignal.timeout(8000),
         });
 
         if (res.status === 429) {
@@ -504,6 +506,21 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
 export async function POST(req: NextRequest) {
   try {
     const body = await req.formData();
+
+    // Twilio signature validation — soft mode (logs failures, does not block)
+    // After confirming the live call passes, switch to hard-block by returning 403
+    const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
+    if (twilioAuthToken) {
+      const sig = req.headers.get("x-twilio-signature") ?? "";
+      const url = `https://cybercraft360.com${req.nextUrl.pathname}${req.nextUrl.search}`;
+      const params: Record<string, string> = {};
+      body.forEach((v, k) => { if (typeof v === "string") params[k] = v; });
+      if (!verifyTwilioSignature(twilioAuthToken, sig, url, params)) {
+        console.warn("[Amy respond] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
+        // TODO: return new NextResponse("Forbidden", { status: 403 }); after live-call verification
+      }
+    }
+
     const speechResult = (body.get("SpeechResult") as string || "").trim();
     const callSid = body.get("CallSid") as string || "unknown";
     // Twilio sends "To" = the number Amy dialed (lead's number) on outbound calls

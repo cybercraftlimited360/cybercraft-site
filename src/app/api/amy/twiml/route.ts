@@ -1,7 +1,19 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { signTtsUrl } from "@/lib/tts-sign";
+import { verifyTwilioSignature } from "@/lib/twilio-verify";
 
 export async function GET(req: NextRequest) {
+  // Twilio signature validation — soft mode (logs failures, does not block)
+  const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
+  if (twilioAuthToken) {
+    const sig = req.headers.get("x-twilio-signature") ?? "";
+    const url = `https://cybercraft360.com${req.nextUrl.pathname}${req.nextUrl.search}`;
+    if (!verifyTwilioSignature(twilioAuthToken, sig, url, {})) {
+      console.warn("[Amy twiml] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
+      // TODO: return new NextResponse("Forbidden", { status: 403 }); after live-call verification
+    }
+  }
+
   const { searchParams } = req.nextUrl;
   const rawName = (searchParams.get("name") || "").trim();
   const hasName = rawName.length > 0 && rawName.toLowerCase() !== "there";

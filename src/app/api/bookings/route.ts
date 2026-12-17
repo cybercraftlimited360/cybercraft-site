@@ -82,8 +82,9 @@ async function sendConfirmationEmails(booking: {
 }
 
 export async function GET(req: NextRequest) {
-  const secret = req.nextUrl.searchParams.get("secret");
-  if (secret !== process.env.ADMIN_SECRET) {
+  const token = req.headers.get("x-admin-token");
+  const adminSecret = process.env.ADMIN_SECRET;
+  if (!token || !adminSecret || token !== Buffer.from(`cc360:${adminSecret}:v2`).toString("base64")) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const bookings = await getBookings();

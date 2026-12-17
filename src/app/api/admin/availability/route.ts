@@ -9,8 +9,12 @@ async function readJson(file: string) {
 }
 
 function isAdmin(req: NextRequest) {
-  return req.nextUrl.searchParams.get("secret") === process.env.ADMIN_SECRET ||
-    req.headers.get("x-admin-secret") === process.env.ADMIN_SECRET;
+  const secret = process.env.ADMIN_SECRET;
+  if (!secret) return false;
+  const token = req.headers.get("x-admin-token");
+  if (token) return token === Buffer.from(`cc360:${secret}:v2`).toString("base64");
+  // Legacy header support (no query-string credential accepted)
+  return req.headers.get("x-admin-secret") === secret;
 }
 
 export async function GET(req: NextRequest) {
