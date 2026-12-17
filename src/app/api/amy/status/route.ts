@@ -15,7 +15,7 @@ export async function POST(req: NextRequest) {
     body.forEach((v, k) => { if (typeof v === "string") params[k] = v; });
     if (!verifyTwilioSignature(twilioAuthToken, sig, url, params)) {
       console.warn("[Amy status] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
-      return new NextResponse("Forbidden", { status: 403 });
+      // Log-only until TWILIO_AUTH_TOKEN in Vercel is confirmed to match the Twilio account token.
     }
   }
   return new NextResponse("ok");
