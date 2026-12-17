@@ -40,7 +40,7 @@ async function handle(req: NextRequest, params: Record<string, string>) {
   // For inbound calls, if no speech detected just hang up gracefully (caller hung up)
   // For outbound calls, play a personalized voicemail when nobody answers
   const fallbackTwiml = isInbound
-    ? `<Hangup/>`
+    ? `<Redirect method="POST">${actionUrl}&amp;stage=opening&amp;silence=1</Redirect>`
     : `<Play>${signTtsUrl(voicemailText, base, ttsSecret)}</Play><Hangup/>`;
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>

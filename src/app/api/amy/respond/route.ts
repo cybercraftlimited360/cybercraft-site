@@ -468,7 +468,7 @@ async function callLLM(messages: Message[], systemPrompt: string): Promise<strin
   throw new Error("All AI providers exhausted");
 }
 
-function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, firstName: string, base: string, ttsSecret: string): string {
+function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, firstName: string, base: string, ttsSecret: string, silence = 0): string {
   // Strip internal signals before speaking
   const clean = spokenText
     .replace(/\[END_CALL\]/gi, "")
@@ -476,13 +476,12 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
     .trim();
 
   const ttsUrl = (text: string) => signTtsUrl(text, base, ttsSecret);
-  const timeoutMsg = signTtsUrl(`Sorry about that — I didn't catch you. Feel free to call us back or visit cybercraft360.com. Have a great day!`, base, ttsSecret);
 
   // Email readback turns have long spoken text — give extra silence timeout so Amy
   // isn't cut off while spelling out a long email address letter by letter
   const isEmailTurn = /\b[a-z]-[a-z]\b|dot com|at gmail|did I get that right/i.test(clean);
   const speechTimeout = isEmailTurn ? "3" : "1";
-  const gatherTimeout = isEmailTurn ? "10" : "5";
+  const gatherTimeout = isEmailTurn ? "10" : "7";
 
   if (shouldEnd) {
     return `<?xml version="1.0" encoding="UTF-8"?>
@@ -498,8 +497,7 @@ function buildTwiml(spokenText: string, shouldEnd: boolean, actionUrl: string, f
   <Gather input="speech" timeout="${gatherTimeout}" speechTimeout="${speechTimeout}" action="${actionUrl}" method="POST">
     <Play>${ttsUrl(clean)}</Play>
   </Gather>
-  <Play>${timeoutMsg}</Play>
-  <Hangup/>
+  <Redirect method="POST">${actionUrl}&amp;silence=${silence + 1}</Redirect>
 </Response>`;
 }
 
@@ -536,6 +534,17 @@ export async function POST(req: NextRequest) {
 
     const base = process.env.NEXT_PUBLIC_SITE_URL || "https://cybercraft360.com";
     const ttsSecret = process.env.ADMIN_SECRET || "";
+
+    // Caller was silent (e.g. mid call-merge): re-prompt twice before saying goodbye
+    const silence = parseInt(req.nextUrl.searchParams.get("silence") || "0", 10) || 0;
+    if (silence > 0 && !speechResult) {
+      const stageQs = stage ? `&amp;stage=${encodeURIComponent(stage)}` : "";
+      const silentAction = `${base}/api/amy/respond?name=${encodeURIComponent(name)}&amp;company=${encodeURIComponent(company)}&amp;challenge=${encodeURIComponent(challenge)}${isInbound ? "&amp;inbound=true" : ""}${stageQs}`;
+      const prompts = ["Hey, are you still there?", "I'm still here whenever you're ready. Just say something and I'll pick right up."];
+      const done = silence > prompts.length;
+      const line = done ? "Looks like I lost you. Feel free to call us back anytime. Take care!" : prompts[silence - 1];
+      return new NextResponse(buildTwiml(line, done, silentAction, firstName, base, ttsSecret, silence), { headers: { "Content-Type": "text/xml" } });
+    }
 
     const historyKey = `amy:call:${callSid}`;
 
