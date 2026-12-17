@@ -507,8 +507,7 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.formData();
 
-    // Twilio signature validation — soft mode (logs failures, does not block)
-    // After confirming the live call passes, switch to hard-block by returning 403
+    // Twilio HMAC-SHA1 signature validation — hard-block mode
     const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
     if (twilioAuthToken) {
       const sig = req.headers.get("x-twilio-signature") ?? "";
@@ -517,7 +516,7 @@ export async function POST(req: NextRequest) {
       body.forEach((v, k) => { if (typeof v === "string") params[k] = v; });
       if (!verifyTwilioSignature(twilioAuthToken, sig, url, params)) {
         console.warn("[Amy respond] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
-        // TODO: return new NextResponse("Forbidden", { status: 403 }); after live-call verification
+        return new NextResponse("Forbidden", { status: 403 });
       }
     }
 

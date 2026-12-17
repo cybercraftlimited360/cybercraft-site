@@ -15,7 +15,7 @@ export async function POST(req: NextRequest) {
     body.forEach((v, k) => { if (typeof v === "string") params[k] = v; });
     if (!verifyTwilioSignature(twilioAuthToken, sig, url, params)) {
       console.warn("[Amy status] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
-      // TODO: return new NextResponse("Forbidden", { status: 403 }); after live-call verification
+      return new NextResponse("Forbidden", { status: 403 });
     }
   }
   return new NextResponse("ok");

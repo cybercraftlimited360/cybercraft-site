@@ -3,14 +3,14 @@ import { signTtsUrl } from "@/lib/tts-sign";
 import { verifyTwilioSignature } from "@/lib/twilio-verify";
 
 export async function GET(req: NextRequest) {
-  // Twilio signature validation — soft mode (logs failures, does not block)
+  // Twilio HMAC-SHA1 signature validation — hard-block mode
   const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
   if (twilioAuthToken) {
     const sig = req.headers.get("x-twilio-signature") ?? "";
     const url = `https://cybercraft360.com${req.nextUrl.pathname}${req.nextUrl.search}`;
     if (!verifyTwilioSignature(twilioAuthToken, sig, url, {})) {
       console.warn("[Amy twiml] Twilio signature MISMATCH — URL:", url, "sig:", sig.slice(0, 12));
-      // TODO: return new NextResponse("Forbidden", { status: 403 }); after live-call verification
+      return new NextResponse("Forbidden", { status: 403 });
     }
   }
 
